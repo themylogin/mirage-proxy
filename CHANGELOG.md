@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Audit log leaked secrets.** `context_snippet` was the first 80 bytes of the request body, so any secret in that window went into the log in clear text. The snippet now shows 30 chars on each side of the match and writes `[REDACTED]` in place of the value.
+- **Same-length secrets got the same decoy.** The old seed `n*31 + i*7 mod 62` had two states, so every second secret of a given length produced an identical fake. The reverse map then pointed at the wrong original and rehydration restored the wrong secret. Fakes now come from a SHA-256 keystream per detection.
+- **Decoys lost their vendor prefix.** `github_pat_`, `glpat-`, `npm_`, `hf_` and ~85 other prefixes were missing from the faker's hand-written list. Detection now extracts the literal prefix from the matching regex and the faker keeps it. The hand-written list is gone.
+
+### Changed
+
+- The faker keeps the shape of the original: separators stay, each letter or digit becomes one of the same class, hex stays hex. Phone, SSN, card, AWS, GitHub, bearer and generic key fakers collapsed into this one generator.
+
 ## v0.8.2 — 2026-04-30
 
 **Theme: false-positive escape hatches, confidence grading, and an honest scope statement.**

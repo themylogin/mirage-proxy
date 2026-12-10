@@ -878,7 +878,7 @@ fn smart_redact(text: &str, state: &ProxyState, faker: &Faker) -> String {
         if value.is_empty() || !result.contains(value.as_str()) {
             continue;
         }
-        let fake = faker.fake(value, &PiiKind::HighEntropy);
+        let fake = faker.fake(value, &PiiKind::HighEntropy, "");
         result = result.replace(value.as_str(), &fake);
         let is_new = {
             let mut seen = state.seen_pii.lock().unwrap();
@@ -940,7 +940,7 @@ fn smart_redact(text: &str, state: &ProxyState, faker: &Faker) -> String {
 
         match action {
             RedactAction::Redact | RedactAction::Mask => {
-                let fake = faker.fake(&entity.original, &entity.kind);
+                let fake = faker.fake(&entity.original, &entity.kind, &entity.prefix);
                 result = result.replace(&entity.original, &fake);
                 if is_new {
                     // Print above status bar: clear line, print, newline

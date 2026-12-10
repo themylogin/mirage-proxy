@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use sha2::{Digest, Sha256};
+
 use crate::redactor::PiiKind;
 use crate::vault::Vault;
 
@@ -29,15 +31,10 @@ impl FakerMaps {
         }
     }
 
-    fn get_or_insert(&mut self, original: &str, generator: impl Fn(usize, &str) -> String) -> String {
-        if let Some(fake) = self.forward.get(original) {
-            return fake.clone();
-        }
-        self.counter += 1;
-        let fake = generator(self.counter, original);
-        self.forward.insert(original.to_string(), fake.clone());
-        self.reverse.insert(fake.clone(), original.to_string());
-        fake
+    fn remember(&mut self, original: &str, fake: &str) {
+        self.forward.insert(original.to_string(), fake.to_string());
+        self.reverse.insert(fake.to_string(), original.to_string());
+        add_connection_component_mappings(self, original, fake);
     }
 
     fn lookup(&self, fake: &str) -> Option<String> {
@@ -124,13 +121,10 @@ static FAKE_SURNAMES: &[&str] = &[
 
 impl Faker {
     pub fn new(vault: Option<Arc<Vault>>, session_id: Option<String>) -> Self {
-        // Load existing mappings from vault for this session
         let mut maps = FakerMaps::new();
         if let (Some(ref vault), Some(ref sid)) = (&vault, &session_id) {
-            let pairs = vault.get_session_mappings(sid);
-            for (original, fake) in pairs {
-                maps.forward.insert(original.clone(), fake.clone());
-                maps.reverse.insert(fake, original);
+            for (original, fake) in vault.get_session_mappings(sid) {
+                maps.remember(&original, &fake);
                 maps.counter += 1;
             }
         }
@@ -142,46 +136,29 @@ impl Faker {
         }
     }
 
-    /// Generate a plausible fake for any PII kind, matching format and length
-    pub fn fake(&self, original: &str, kind: &PiiKind) -> String {
-        // Check vault first for persisted mapping
-        if let Some(ref vault) = self.vault {
-            if let Some(fake) = vault.get_fake(original) {
-                // Also cache in memory
-                let mut maps = self.maps.lock().unwrap();
-                maps.forward.insert(original.to_string(), fake.clone());
-                maps.reverse.insert(fake.clone(), original.to_string());
-                // Add component-level reverse mappings for better rehydration robustness.
-                if matches!(kind, PiiKind::ConnectionString) {
-                    add_connection_component_mappings(&mut maps, original, &fake);
-                }
-                return fake;
-            }
-        }
-
+    /// `prefix` is the vendor prefix detection found in the original (`ghp_`, `AKIA`).
+    /// The fake keeps it and reshapes the rest.
+    pub fn fake(&self, original: &str, kind: &PiiKind, prefix: &str) -> String {
         let mut maps = self.maps.lock().unwrap();
-        let fake = maps.get_or_insert(original, |n, orig| {
-            match kind {
-                PiiKind::Email => fake_email(n, orig),
-                PiiKind::Phone => fake_phone(n, orig),
-                PiiKind::CreditCard => fake_credit_card(n, orig),
-                PiiKind::Ssn => fake_ssn(n),
-                PiiKind::IpAddress => fake_ip(n),
-                PiiKind::AwsKey => fake_aws_key(n),
-                PiiKind::GithubToken => fake_prefixed_token(n, orig),
-                PiiKind::GenericApiKey => fake_prefixed_token(n, orig),
-                PiiKind::BearerToken => fake_bearer(n, orig),
-                PiiKind::ConnectionString => fake_connection_string(n, orig),
-                PiiKind::PrivateKey => fake_private_key(orig),
-                PiiKind::HighEntropy => fake_high_entropy(n, orig),
-            }
-        });
-
-        if matches!(kind, PiiKind::ConnectionString) {
-            add_connection_component_mappings(&mut maps, original, &fake);
+        if let Some(fake) = maps.forward.get(original) {
+            return fake.clone();
+        }
+        if let Some(fake) = self.vault.as_ref().and_then(|v| v.get_fake(original)) {
+            maps.remember(original, &fake);
+            return fake;
         }
 
-        // Persist to vault with session scope
+        maps.counter += 1;
+        let mut stream = ByteStream::new(maps.counter);
+        let fake = match kind {
+            PiiKind::Email => fake_email(&mut stream, original),
+            PiiKind::IpAddress => fake_ip(&mut stream),
+            PiiKind::ConnectionString => fake_connection_string(&mut stream, original),
+            PiiKind::PrivateKey => fake_private_key(original),
+            _ => fake_shaped(&mut stream, prefix, original),
+        };
+        maps.remember(original, &fake);
+
         if let Some(ref vault) = self.vault {
             let sid = self.session_id.as_deref().unwrap_or("default");
             vault.put_session(sid, original, &fake, kind.label());
@@ -210,169 +187,118 @@ impl Faker {
     }
 }
 
-/// Deterministic pseudo-random char from a seed
-fn seeded_char(seed: usize, charset: &[u8]) -> char {
-    charset[seed % charset.len()] as char
+/// Deterministic byte source: SHA-256 keystream over (counter, block).
+/// Every counter yields an unrelated stream, so same-length values never collide.
+struct ByteStream {
+    counter: usize,
+    block: u64,
+    buf: [u8; 32],
+    pos: usize,
 }
 
-fn seeded_digit(seed: usize) -> char {
-    b"0123456789"[seed % 10] as char
-}
-
-fn seeded_alnum(seed: usize) -> char {
-    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    CHARS[seed % CHARS.len()] as char
-}
-
-/// Generate fake string matching length with alphanumeric chars
-fn fake_alnum_string(n: usize, len: usize) -> String {
-    (0..len).map(|i| seeded_alnum(n * 31 + i * 7)).collect()
-}
-
-// --- Per-kind fakers ---
-
-fn fake_email(n: usize, original: &str) -> String {
-    let name = FAKE_NAMES[n % FAKE_NAMES.len()];
-    let surname = FAKE_SURNAMES[(n * 7) % FAKE_SURNAMES.len()];
-    let domain = FAKE_DOMAINS[(n * 3) % FAKE_DOMAINS.len()];
-
-    let fake = format!("{}.{}@{}", name, surname, domain);
-
-    // Try to match original length by adjusting
-    if fake.len() < original.len() {
-        let diff = original.len() - fake.len();
-        let padding: String = (0..diff).map(|i| seeded_digit(n + i)).collect();
-        format!("{}.{}{}@{}", name, surname, padding, domain)
-    } else {
-        fake
+impl ByteStream {
+    fn new(counter: usize) -> Self {
+        ByteStream { counter, block: 0, buf: [0; 32], pos: 32 }
     }
-}
 
-fn fake_phone(n: usize, original: &str) -> String {
-    let area = 200 + (n * 37 % 800);
-    let mid = 100 + (n * 53 % 900);
-    let last = 1000 + (n * 71 % 9000);
-
-    // Preserve the format of the original
-    if original.starts_with('+') {
-        let country = if original.starts_with("+1") { "+1" } else { "+1" };
-        if original.contains('(') {
-            format!("{} ({}) {}-{}", country, area, mid, last)
-        } else if original.contains('-') {
-            format!("{}-{}-{}-{}", country, area, mid, last)
-        } else {
-            format!("{}{}{}{}", country, area, mid, last)
+    fn next_byte(&mut self) -> u8 {
+        if self.pos == self.buf.len() {
+            let mut hasher = Sha256::new();
+            hasher.update(self.counter.to_le_bytes());
+            hasher.update(self.block.to_le_bytes());
+            self.buf = hasher.finalize().into();
+            self.block += 1;
+            self.pos = 0;
         }
-    } else if original.contains('(') {
-        format!("({}) {}-{}", area, mid, last)
-    } else if original.contains('-') {
-        format!("{}-{}-{}", area, mid, last)
-    } else if original.contains('.') {
-        format!("{}.{}.{}", area, mid, last)
-    } else if original.contains(' ') {
-        format!("{} {} {}", area, mid, last)
-    } else {
-        format!("{}{}{}", area, mid, last)
+        let byte = self.buf[self.pos];
+        self.pos += 1;
+        byte
+    }
+
+    fn index(&mut self, len: usize) -> usize {
+        self.next_byte() as usize % len
+    }
+
+    fn pick(&mut self, charset: &[u8]) -> char {
+        charset[self.index(charset.len())] as char
+    }
+
+    fn alnum(&mut self, len: usize) -> String {
+        (0..len)
+            .map(|_| self.pick(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"))
+            .collect()
     }
 }
 
-fn fake_credit_card(n: usize, original: &str) -> String {
-    // Preserve prefix type (4=Visa, 5=MC, 3=Amex, 6=Discover)
-    let first = original.chars().next().unwrap_or('4');
-    let digits: String = std::iter::once(first)
-        .chain((1..16).map(|i| seeded_digit(n * 13 + i)))
+/// Keeps the prefix and every separator; swaps each alphanumeric for one of the same
+/// class. Hex stays hex so `[a-f0-9]{64}` secrets keep their look.
+fn fake_shaped(stream: &mut ByteStream, prefix: &str, original: &str) -> String {
+    let body = &original[prefix.len()..];
+    let hex_only = body
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .all(|c| c.is_ascii_hexdigit());
+    let shaped: String = body
+        .chars()
+        .map(|c| {
+            let class: &[u8] = match c {
+                c if c.is_ascii_digit() => b"0123456789",
+                c if c.is_ascii_lowercase() && hex_only => b"abcdef",
+                c if c.is_ascii_uppercase() && hex_only => b"ABCDEF",
+                c if c.is_ascii_lowercase() => b"abcdefghijklmnopqrstuvwxyz",
+                c if c.is_ascii_uppercase() => b"ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                _ => return c,
+            };
+            stream.pick(class)
+        })
         .collect();
+    format!("{}{}", prefix, shaped)
+}
 
-    // Preserve separator format
-    if original.contains('-') {
-        format!("{}-{}-{}-{}", &digits[0..4], &digits[4..8], &digits[8..12], &digits[12..16])
-    } else if original.contains(' ') {
-        format!("{} {} {} {}", &digits[0..4], &digits[4..8], &digits[8..12], &digits[12..16])
-    } else {
-        digits
+fn fake_email(stream: &mut ByteStream, original: &str) -> String {
+    let name = FAKE_NAMES[stream.index(FAKE_NAMES.len())];
+    let surname = FAKE_SURNAMES[stream.index(FAKE_SURNAMES.len())];
+    let domain = FAKE_DOMAINS[stream.index(FAKE_DOMAINS.len())];
+    let fake = format!("{}.{}@{}", name, surname, domain);
+    if fake.len() >= original.len() {
+        return fake;
     }
+    let padding: String = (0..original.len() - fake.len())
+        .map(|_| stream.pick(b"0123456789"))
+        .collect();
+    format!("{}.{}{}@{}", name, surname, padding, domain)
 }
 
-fn fake_ssn(n: usize) -> String {
-    let a = 100 + (n * 37 % 900);
-    let b = 10 + (n * 53 % 90);
-    let c = 1000 + (n * 71 % 9000);
-    format!("{}-{}-{}", a, b, c)
+fn fake_ip(stream: &mut ByteStream) -> String {
+    format!(
+        "{}.{}.{}.{}",
+        10 + stream.index(246),
+        stream.index(256),
+        stream.index(256),
+        1 + stream.index(254)
+    )
 }
 
-fn fake_ip(n: usize) -> String {
-    let a = 10 + (n * 37 % 246);
-    let b = (n * 53) % 256;
-    let c = (n * 71) % 256;
-    let d = 1 + (n * 97 % 254);
-    format!("{}.{}.{}.{}", a, b, c, d)
-}
-
-fn fake_aws_key(n: usize) -> String {
-    // AKIA + 16 uppercase alphanumeric
-    let suffix: String = (0..16).map(|i| {
-        const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-        CHARS[(n * 31 + i * 7) % CHARS.len()] as char
-    }).collect();
-    format!("AKIA{}", suffix)
-}
-
-fn fake_prefixed_token(n: usize, original: &str) -> String {
-    // Preserve prefix (ghp_, sk-, sk-proj-, xox, AIza, etc.)
-    let prefixes = ["sk-proj-", "sk-", "ghp_", "ghs_", "gho_", "ghu_", "ghr_",
-                     "xoxb-", "xoxp-", "xoxa-", "xoxo-", "xoxr-", "xoxs-", "AIza"];
-
-    let mut prefix = "";
-    for p in &prefixes {
-        if original.starts_with(p) {
-            prefix = p;
-            break;
-        }
-    }
-
-    let suffix_len = original.len() - prefix.len();
-    let suffix = fake_alnum_string(n, suffix_len);
-    format!("{}{}", prefix, suffix)
-}
-
-fn fake_bearer(n: usize, original: &str) -> String {
-    // "Bearer " + token
-    let token_part = if original.len() > 7 { &original[7..] } else { original };
-    let fake_token = fake_alnum_string(n, token_part.len());
-    format!("Bearer {}", fake_token)
-}
-
-fn fake_connection_string(n: usize, original: &str) -> String {
-    // Preserve protocol, fake the credentials and host
-    let protocol = if original.starts_with("postgresql://") {
-        "postgresql://"
-    } else if original.starts_with("postgres://") {
-        "postgres://"
-    } else if original.starts_with("mysql://") {
-        "mysql://"
-    } else if original.starts_with("mongodb+srv://") {
-        "mongodb+srv://"
-    } else if original.starts_with("mongodb://") {
-        "mongodb://"
-    } else if original.starts_with("redis://") {
-        "redis://"
-    } else {
-        "postgres://"
-    };
-
-    let user = FAKE_NAMES[n % FAKE_NAMES.len()];
-    let pass = fake_alnum_string(n * 3, 12);
-    let host = format!("db{}.internal", n % 100);
+fn fake_connection_string(stream: &mut ByteStream, original: &str) -> String {
+    let protocol = ["postgresql://", "postgres://", "mysql://", "mongodb+srv://", "mongodb://", "redis://"]
+        .into_iter()
+        .find(|p| original.starts_with(p))
+        .unwrap_or("postgres://");
     let port = match protocol {
-        p if p.contains("postgres") => 5432,
         p if p.contains("mysql") => 3306,
         p if p.contains("mongo") => 27017,
         p if p.contains("redis") => 6379,
         _ => 5432,
     };
-    let db = format!("app_{}", n % 50);
-
-    format!("{}{}:{}@{}:{}/{}", protocol, user, pass, host, port, db)
+    format!(
+        "{}{}:{}@db{}.internal:{}/app_{}",
+        protocol,
+        FAKE_NAMES[stream.index(FAKE_NAMES.len())],
+        stream.alnum(12),
+        stream.index(100),
+        port,
+        stream.index(50)
+    )
 }
 
 #[derive(Debug)]
@@ -467,35 +393,70 @@ fn fake_private_key(original: &str) -> String {
     format!("{}\n{}\n{}", header.0, fake_content, header.1)
 }
 
-fn fake_high_entropy(n: usize, original: &str) -> String {
-    // Match exact length with similar character set
-    let has_upper = original.chars().any(|c| c.is_ascii_uppercase());
-    let has_lower = original.chars().any(|c| c.is_ascii_lowercase());
-    let has_digit = original.chars().any(|c| c.is_ascii_digit());
-    let has_special = original.contains('+') || original.contains('/') || original.contains('=') || original.contains('_') || original.contains('-');
-
-    let mut charset: Vec<u8> = Vec::new();
-    if has_lower { charset.extend_from_slice(b"abcdefghijklmnopqrstuvwxyz"); }
-    if has_upper { charset.extend_from_slice(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ"); }
-    if has_digit { charset.extend_from_slice(b"0123456789"); }
-    if has_special { charset.extend_from_slice(b"+/=_-"); }
-    if charset.is_empty() { charset.extend_from_slice(b"abcdefghijklmnopqrstuvwxyz0123456789"); }
-
-    (0..original.len())
-        .map(|i| seeded_char(n * 31 + i * 7, &charset))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::redactor::detect;
+
+    fn fake_detected(faker: &Faker, text: &str) -> String {
+        let entities = detect(text);
+        assert_eq!(entities.len(), 1, "expected one entity in {text}");
+        let e = &entities[0];
+        faker.fake(&e.original, &e.kind, &e.prefix)
+    }
+
+    #[test]
+    fn same_length_tokens_get_distinct_fakes() {
+        let faker = Faker::new(None, None);
+        let fakes: Vec<String> = ["A", "B", "C", "D"]
+            .iter()
+            .map(|c| fake_detected(&faker, &format!("ghp_{}", c.repeat(36))))
+            .collect();
+        for (i, a) in fakes.iter().enumerate() {
+            for b in &fakes[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn github_fine_grained_pat_keeps_prefix() {
+        let faker = Faker::new(None, None);
+        let token = format!("github_pat_{}", "A".repeat(82));
+        let fake = fake_detected(&faker, &token);
+        assert!(fake.starts_with("github_pat_"), "{fake}");
+        assert_eq!(fake.len(), token.len());
+        assert_ne!(fake, token);
+        assert!(fake[11..].chars().all(|c| c.is_ascii_uppercase()));
+    }
+
+    #[test]
+    fn shaped_keeps_separators_and_char_classes() {
+        let mut stream = ByteStream::new(1);
+        let fake = fake_shaped(&mut stream, "sk-", "sk-Ab3_x9-Z");
+        assert_eq!(fake.len(), 11);
+        assert!(fake.starts_with("sk-"));
+        assert_eq!(&fake[6..7], "_");
+        assert_eq!(&fake[9..10], "-");
+        assert!(fake.chars().nth(3).unwrap().is_ascii_uppercase());
+        assert!(fake.chars().nth(4).unwrap().is_ascii_lowercase());
+        assert!(fake.chars().nth(5).unwrap().is_ascii_digit());
+    }
+
+    #[test]
+    fn shaped_keeps_hex_hex() {
+        let mut stream = ByteStream::new(1);
+        let fake = fake_shaped(&mut stream, "", "deadbeef0123456789abcdef");
+        assert!(fake.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(fake.chars().all(|c| !c.is_ascii_uppercase()));
+    }
 
     #[test]
     fn test_consistent_fake() {
         let faker = Faker::new(None, None);
         let email = "real@company.com";
-        let fake1 = faker.fake(email, &PiiKind::Email);
-        let fake2 = faker.fake(email, &PiiKind::Email);
+        let fake1 = faker.fake(email, &PiiKind::Email, "");
+        let fake2 = faker.fake(email, &PiiKind::Email, "");
         assert_eq!(fake1, fake2);
         assert_ne!(fake1, email);
         assert!(fake1.contains('@'));
@@ -504,27 +465,48 @@ mod tests {
     #[test]
     fn test_phone_format_preserved() {
         let faker = Faker::new(None, None);
-        let phone = "(555) 123-4567";
-        let fake = faker.fake(phone, &PiiKind::Phone);
-        assert!(fake.contains('('));
-        assert!(fake.contains(')'));
-        assert!(fake.contains('-'));
+        let fake = faker.fake("(555) 123-4567", &PiiKind::Phone, "");
+        assert_eq!(fake.len(), 14);
+        assert_eq!(&fake[0..1], "(");
+        assert_eq!(&fake[4..6], ") ");
+        assert_eq!(&fake[9..10], "-");
+        assert_ne!(fake, "(555) 123-4567");
     }
 
     #[test]
     fn test_aws_key_format() {
         let faker = Faker::new(None, None);
         let key = ["AKIA", "IOSFODNN7EXAMPLE"].join("");
-        let fake = faker.fake(&key, &PiiKind::AwsKey);
-        assert!(fake.starts_with("AKIA"));
+        let fake = fake_detected(&faker, &key);
+        assert!(fake.starts_with("AKIA"), "{fake}");
         assert_eq!(fake.len(), key.len());
+        assert_ne!(fake, key);
+    }
+
+    #[test]
+    fn openai_project_key_keeps_full_prefix() {
+        let faker = Faker::new(None, None);
+        let key = format!("sk-proj-{}T3BlbkFJ{}", "a".repeat(60), "b".repeat(60));
+        let fake = fake_detected(&faker, &key);
+        assert!(fake.starts_with("sk-proj-"), "{fake}");
+        assert_eq!(fake.len(), key.len());
+    }
+
+    #[test]
+    fn bearer_keeps_scheme_word() {
+        let faker = Faker::new(None, None);
+        let header = format!("Bearer {}", "x".repeat(40));
+        let fake = fake_detected(&faker, &header);
+        assert!(fake.starts_with("Bearer "), "{fake}");
+        assert_eq!(fake.len(), header.len());
+        assert_ne!(fake, header);
     }
 
     #[test]
     fn test_high_entropy_length_match() {
         let faker = Faker::new(None, None);
         let secret = "aB3dE6gH9jK2mN5pQ8sT1vW4yZ7bC0eF3hI6kL9";
-        let fake = faker.fake(secret, &PiiKind::HighEntropy);
+        let fake = faker.fake(secret, &PiiKind::HighEntropy, "");
         assert_eq!(fake.len(), secret.len());
         assert_ne!(fake, secret);
     }
@@ -533,48 +515,47 @@ mod tests {
     fn test_rehydrate() {
         let faker = Faker::new(None, None);
         let email = "real@company.com";
-        let fake = faker.fake(email, &PiiKind::Email);
+        let fake = faker.fake(email, &PiiKind::Email, "");
         let text = format!("Contact {}", fake);
-        let rehydrated = faker.rehydrate(&text);
-        assert_eq!(rehydrated, format!("Contact {}", email));
+        assert_eq!(faker.rehydrate(&text), format!("Contact {}", email));
     }
 
     #[test]
     fn test_ssn_format() {
         let faker = Faker::new(None, None);
-        let ssn = "123-45-6789";
-        let fake = faker.fake(ssn, &PiiKind::Ssn);
-        assert_ne!(fake, ssn);
-        // Should match XXX-XX-XXXX format
-        let parts: Vec<&str> = fake.split('-').collect();
-        assert_eq!(parts.len(), 3);
+        let fake = faker.fake("123-45-6789", &PiiKind::Ssn, "");
+        assert_ne!(fake, "123-45-6789");
+        assert_eq!(fake.len(), 11);
+        assert_eq!(&fake[3..4], "-");
+        assert_eq!(&fake[6..7], "-");
+        assert!(fake.chars().filter(|c| *c != '-').all(|c| c.is_ascii_digit()));
     }
 
     #[test]
     fn test_ip_format() {
         let faker = Faker::new(None, None);
-        let ip = "192.168.1.100";
-        let fake = faker.fake(ip, &PiiKind::IpAddress);
-        assert_ne!(fake, ip);
-        let parts: Vec<&str> = fake.split('.').collect();
-        assert_eq!(parts.len(), 4);
+        let fake = faker.fake("192.168.1.100", &PiiKind::IpAddress, "");
+        assert_ne!(fake, "192.168.1.100");
+        let octets: Vec<u32> = fake.split('.').map(|o| o.parse().unwrap()).collect();
+        assert_eq!(octets.len(), 4);
+        assert!(octets.iter().all(|o| *o <= 255));
     }
 
     #[test]
     fn test_connection_string_protocol_preserved() {
         let faker = Faker::new(None, None);
         let conn = "mongodb+srv://admin:secret@cluster0.abc.mongodb.net/mydb";
-        let fake = faker.fake(conn, &PiiKind::ConnectionString);
+        let fake = faker.fake(conn, &PiiKind::ConnectionString, "");
         assert!(fake.starts_with("mongodb+srv://"));
+        assert!(fake.contains(":27017/"));
     }
 
     #[test]
     fn test_connection_string_component_rehydrate() {
         let faker = Faker::new(None, None);
         let original = "postgresql://chandika:realSecretPass@db.prod.internal:5432/app_prod";
-        let fake = faker.fake(original, &PiiKind::ConnectionString);
+        let fake = faker.fake(original, &PiiKind::ConnectionString, "");
 
-        // Simulate model rewriting around fake components
         let fake_parts = parse_connection_parts(&fake).unwrap();
         let rewritten = format!(
             "psql \"postgresql://{}:{}@{}:5432/{}\"",
@@ -597,14 +578,10 @@ mod tests {
         maps.reverse.insert("at".to_string(), "pscale_api_real".to_string());
         maps.reverse.insert("pscale_api_fake.abc123".to_string(), "pscale_api_real.abc123".to_string());
 
-        let input = "pattern file_path pscale_api_fake.abc123";
-        let out = maps.rehydrate(input);
+        let out = maps.rehydrate("pattern file_path pscale_api_fake.abc123");
 
-        // short/tiny mappings are ignored completely
         assert!(out.contains("pattern"));
         assert!(out.contains("file_path"));
-        // real fake key still rehydrates
         assert!(out.contains("pscale_api_real.abc123"));
     }
-
 }

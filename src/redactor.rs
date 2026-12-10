@@ -49,6 +49,7 @@ impl Confidence {
 pub struct PiiEntity {
     pub kind: PiiKind,
     pub pattern_name: Option<String>,
+    pub prefix: String,
     pub start: usize,
     pub end: usize,
     pub original: String,
@@ -132,16 +133,33 @@ static PATTERN_DEFS: &[PatternDef] = &[
     PatternDef { kind: PiiKind::PrivateKey, pattern: r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----.+?-----END (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----" },
 ];
 
-static COMPILED_PATTERNS: Lazy<Vec<(PiiKind, Option<&'static str>, Regex)>> = Lazy::new(|| {
-    let mut patterns: Vec<(PiiKind, Option<&'static str>, Regex)> = PATTERN_DEFS
+struct CompiledPattern {
+    kind: PiiKind,
+    name: Option<&'static str>,
+    regex: Regex,
+    literal_prefixes: Vec<String>,
+}
+
+static COMPILED_PATTERNS: Lazy<Vec<CompiledPattern>> = Lazy::new(|| {
+    let mut patterns: Vec<CompiledPattern> = PATTERN_DEFS
         .iter()
-        .map(|p| (p.kind.clone(), None, Regex::new(p.pattern).unwrap()))
+        .map(|p| CompiledPattern {
+            kind: p.kind.clone(),
+            name: None,
+            regex: Regex::new(p.pattern).unwrap(),
+            literal_prefixes: literal_prefixes(p.pattern),
+        })
         .collect();
 
     // Add extended patterns from Gitleaks + secrets-patterns-db
     for sp in crate::patterns::SECRET_PATTERNS {
         match Regex::new(sp.regex) {
-            Ok(re) => patterns.push((sp.kind.clone(), Some(sp.name), re)),
+            Ok(re) => patterns.push(CompiledPattern {
+                kind: sp.kind.clone(),
+                name: Some(sp.name),
+                regex: re,
+                literal_prefixes: literal_prefixes(sp.regex),
+            }),
             Err(e) => {
                 eprintln!("  ⚠ skipping pattern '{}': {}", sp.name, e);
             }
@@ -247,19 +265,46 @@ impl TokenMap {
 }
 
 /// Detect all PII entities in text
+/// Vendor prefixes (`ghp_`, `sk-proj-`, `AKIA`) come from the regex itself, so the
+/// faker keeps them without a second hand-written list.
+fn literal_prefixes(pattern: &str) -> Vec<String> {
+    let Ok(hir) = regex_syntax::parse(pattern) else {
+        return Vec::new();
+    };
+    let seq = regex_syntax::hir::literal::Extractor::new()
+        .limit_class(8)
+        .extract(&hir);
+    let Some(literals) = seq.literals() else {
+        return Vec::new();
+    };
+    literals
+        .iter()
+        .map(|l| String::from_utf8_lossy(l.as_bytes()).into_owned())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
 pub fn detect(text: &str) -> Vec<PiiEntity> {
     let mut entities = Vec::new();
 
     // Pattern-based detection
-    for (kind, pattern_name, regex) in COMPILED_PATTERNS.iter() {
-        for m in regex.find_iter(text) {
+    for pattern in COMPILED_PATTERNS.iter() {
+        for m in pattern.regex.find_iter(text) {
+            let prefix = pattern
+                .literal_prefixes
+                .iter()
+                .filter(|p| p.len() < m.len() && m.as_str().starts_with(p.as_str()))
+                .max_by_key(|p| p.len())
+                .cloned()
+                .unwrap_or_default();
             entities.push(PiiEntity {
-                kind: kind.clone(),
-                pattern_name: pattern_name.map(|s| s.to_string()),
+                kind: pattern.kind.clone(),
+                pattern_name: pattern.name.map(|s| s.to_string()),
+                prefix,
                 start: m.start(),
                 end: m.end(),
                 original: m.as_str().to_string(),
-                confidence: kind.confidence(),
+                confidence: pattern.kind.confidence(),
             });
         }
     }
@@ -284,6 +329,7 @@ pub fn detect(text: &str) -> Vec<PiiEntity> {
             entities.push(PiiEntity {
                 kind: PiiKind::HighEntropy,
                 pattern_name: Some("High-Entropy String".to_string()),
+                prefix: String::new(),
                 start: m.start(),
                 end: m.end(),
                 original: s.to_string(),
@@ -329,6 +375,26 @@ pub fn redact(text: &str, token_map: &TokenMap) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_prefixes_come_from_the_regex() {
+        assert_eq!(
+            literal_prefixes(r"\b(?:ghp|ghs)_[a-zA-Z0-9]{36,}\b"),
+            vec!["ghp_", "ghs_"]
+        );
+        assert_eq!(literal_prefixes(r"\bsk-(?:proj|admin)-[A-Za-z0-9]{58}\b"), vec!["sk-proj-", "sk-admin-"]);
+        assert_eq!(literal_prefixes(r"\b\d{3}-\d{2}-\d{4}\b"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn detect_attaches_the_matched_prefix() {
+        let text = format!("key {} and ssn 123-45-6789", ["AKIA", "IOSFODNN7EXAMPLE"].join(""));
+        let entities = detect(&text);
+        let aws = entities.iter().find(|e| e.kind == PiiKind::AwsKey).unwrap();
+        assert_eq!(aws.prefix, "AKIA");
+        let ssn = entities.iter().find(|e| e.kind == PiiKind::Ssn).unwrap();
+        assert_eq!(ssn.prefix, "");
+    }
 
     #[test]
     fn test_email_detection() {
