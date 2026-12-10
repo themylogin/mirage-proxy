@@ -1,0 +1,12 @@
+services:
+  mirage-proxy:
+    build: .
+    image: mirage-proxy:local
+    command: ["--config", "/config/mirage.yaml", "--bind", "0.0.0.0", "--no-update-check"]
+    volumes:
+      - ./mirage.yaml:/config/mirage.yaml:ro
+      - mirage-data:/data
+    restart: unless-stopped
+
+volumes:
+  mirage-data:
