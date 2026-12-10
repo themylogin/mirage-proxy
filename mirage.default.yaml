@@ -47,9 +47,11 @@ allowlist: []
   # - "*@company.com"
   # - "sk-test-*"
 
-# Blocklist: always redact these (overrides allowlist)
+# Blocklist: literal strings that mirage always substitutes.
+# Independent of sensitivity, confidence, and --flag.
 blocklist: []
-  # - "*@personal.com"
+  # - "my-internal-hostname.corp"
+  # - "pass-Word-123"
 
 # Audit log
 audit:

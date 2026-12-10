@@ -13,7 +13,7 @@ use tracing::{debug, warn};
 use crate::audit::AuditLog;
 use crate::config::{Config, RedactAction, Sensitivity};
 use crate::faker::Faker;
-use crate::redactor::{detect, Confidence};
+use crate::redactor::{detect, Confidence, PiiKind};
 use crate::session::SessionManager;
 use crate::stats::Stats;
 
@@ -870,11 +870,37 @@ fn smart_redact(text: &str, state: &ProxyState, faker: &Faker) -> String {
         return text.to_string();
     }
 
-    let entities = detect(text);
     let mut result = text.to_string();
     let mut new_redaction_count: u64 = 0;
 
+    let mut blocklist_fakes: Vec<String> = Vec::new();
+    for value in &state.config.blocklist {
+        if value.is_empty() || !result.contains(value.as_str()) {
+            continue;
+        }
+        let fake = faker.fake(value, &PiiKind::HighEntropy);
+        result = result.replace(value.as_str(), &fake);
+        let is_new = {
+            let mut seen = state.seen_pii.lock().unwrap();
+            seen.insert(value.clone())
+        };
+        if is_new {
+            if let Some(ref audit) = state.audit_log {
+                audit.log("BLOCKLIST", &RedactAction::Redact, value, text, 1.0);
+            }
+            let preview = truncate_preview(value, 40);
+            eprint!("\r\x1b[2K  🛡️  BLOCKLIST [{} chars] → {}\n", value.len(), preview);
+            new_redaction_count += 1;
+        }
+        blocklist_fakes.push(fake);
+    }
+
+    let entities = detect(&result);
+
     for entity in &entities {
+        if blocklist_fakes.iter().any(|fake| fake.contains(&entity.original) || entity.original.contains(fake.as_str())) {
+            continue;
+        }
         let label = entity.kind.label();
         let mut action = state.config.should_redact(label);
 
@@ -1065,7 +1091,37 @@ fn redact_json_value(value: &mut Value, state: &ProxyState, faker: &Faker) {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_textual_content_type, should_skip_redaction_for_payload};
+    use super::{is_textual_content_type, should_skip_redaction_for_payload, smart_redact, ProxyState};
+    use crate::config::{Config, Sensitivity};
+    use crate::session::SessionManager;
+    use crate::stats::Stats;
+    use reqwest::Client;
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    #[test]
+    fn blocklist_substitutes_at_low_sensitivity_and_overrides_flag() {
+        let mut config = Config::load(Some("this-file-does-not-exist.yaml"));
+        config.sensitivity = Sensitivity::Low;
+        config.blocklist = vec!["corp-db-01.internal".to_string()];
+        let state = ProxyState {
+            client: Client::new(),
+            sessions: SessionManager::new(None),
+            config,
+            audit_log: None,
+            stats: Stats::new(),
+            seen_pii: Mutex::new(HashSet::new()),
+            flagged_originals: Mutex::new(HashSet::from(["corp-db-01.internal".to_string()])),
+        };
+        let (_, faker) = state.sessions.get_faker("default");
+
+        let out = smart_redact("ssh admin@corp-db-01.internal now", &state, &faker);
+
+        assert!(!out.contains("corp-db-01.internal"), "{out}");
+        assert!(out.starts_with("ssh admin@"), "{out}");
+        assert!(out.ends_with(" now"), "{out}");
+        assert_eq!(out.len(), "ssh admin@corp-db-01.internal now".len());
+    }
 
     #[test]
     fn non_text_data_url_is_skipped() {

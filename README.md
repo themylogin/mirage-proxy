@@ -281,6 +281,9 @@ rules:
   mask: [EMAIL, PHONE]
   warn_only: [IP_ADDRESS]
 
+blocklist:            # literal strings, always substituted
+  - "corp-db-01.internal"
+
 audit:
   enabled: true
   path: "./mirage-audit.jsonl"

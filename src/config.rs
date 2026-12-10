@@ -18,7 +18,6 @@ pub struct Config {
     #[allow(dead_code)]
     pub allowlist: Vec<String>,
     #[serde(default)]
-    #[allow(dead_code)]
     pub blocklist: Vec<String>,
     #[serde(default)]
     pub bypass: Vec<String>,
